@@ -4,9 +4,12 @@
 Runs on the Mac Mini. Reads HA scenes over `ssh ha-pi`, then upserts matching
 HomeKit action sets through the local HomeKit MCP Helper.
 
-Home Assistant allows two scenes to share a display name. Apple Home does not.
-The first scene keeps the Home Assistant name. A later scene with the same name
-gets a room prefix taken from its id (Guest Room Chill, Kitchen Dinner Time).
+Scene names must be unique in Home Assistant, because Apple Home rejects a
+second scene with the same name. The sync stops if two scenes share a name.
+
+A sync of a scene deletes the Apple Home scene and creates it again. The icon
+and any Apple automation that uses the scene are lost, so sync only the scenes
+that changed, and set the icons afterwards (--only).
 """
 from __future__ import annotations
 
@@ -62,6 +65,9 @@ for scene in scenes:
             action['xy_color'] = [float(attrs['xy_color'][0]), float(attrs['xy_color'][1])]
         if 'color_temp' in attrs and attrs.get('color_temp') is not None:
             action['color_temperature'] = int(attrs['color_temp'])
+        elif attrs.get('color_mode') == 'color_temp' and attrs.get('color_temp_kelvin'):
+            # 454 mireds is the warmest value the lamps accept.
+            action['color_temperature'] = min(454, round(1000000 / int(attrs['color_temp_kelvin'])))
         if domain == 'cover':
             if action['state'] == 'open':
                 action['target_position'] = 100
@@ -81,30 +87,11 @@ print(json.dumps(out, sort_keys=True))
     return json.loads(run(["ssh", "ha-pi", f"python3 -c {shlex.quote(code)}"], timeout=90))
 
 
-def assign_apple_names(scenes: list[dict[str, Any]]) -> None:
-    """Give each scene a unique Apple Home name. First copy keeps the HA name."""
-    used: set[str] = set()
-    for scene in scenes:
-        name = scene.get("name")
-        if not isinstance(name, str) or not name:
-            scene["apple_name"] = None
-            continue
-        apple = name
-        if apple in used:
-            sid = str(scene.get("id") or "")
-            if sid.startswith("guest_room_"):
-                apple = f"Guest Room {name}"
-            elif sid.startswith("kitchen_"):
-                apple = f"Kitchen {name}"
-            else:
-                apple = f"{name} ({sid})"
-            base = apple
-            n = 2
-            while apple in used:
-                apple = f"{base} {n}"
-                n += 1
-        used.add(apple)
-        scene["apple_name"] = apple
+def check_unique_names(scenes: list[dict[str, Any]]) -> None:
+    names = [str(s.get("name")).casefold() for s in scenes]
+    doubled = sorted({n for n in names if names.count(n) > 1})
+    if doubled:
+        raise RuntimeError(f"Duplicate scene names in Home Assistant: {', '.join(doubled)}")
 
 
 def canonical_hash(scenes: list[dict[str, Any]]) -> str:
@@ -134,8 +121,35 @@ def sync(scenes: list[dict[str, Any]], dry_run: bool = False) -> list[str]:
     if not homes:
         raise RuntimeError(f"Apple Home not found: {HOME_NAME}")
 
+    # A new bridged accessory can lack its serial number (the entity id) for a
+    # while. Then match a light or switch by name and pass the accessory id.
+    by_name: dict[str, str] = {}
+    serials: set[str] = set()
+
+    def index(node: Any) -> None:
+        if isinstance(node, dict):
+            if "services" in node and node.get("name") and node.get("id"):
+                by_name[node["name"].casefold()] = node["id"]
+                serials.update(
+                    c.get("value") for s in node["services"] for c in s.get("characteristics", [])
+                    if c.get("description") == "Serial Number" and c.get("value")
+                )
+            for value in node.values():
+                index(value)
+        elif isinstance(node, list):
+            for value in node:
+                index(value)
+
+    index(homes[0])
     for scene in scenes:
-        apple_name = scene.get("apple_name") or scene.get("name")
+        for action in scene.get("actions") or []:
+            entity_id = action["entity_id"]
+            domain, _, object_id = entity_id.partition(".")
+            if domain in {"light", "switch"} and entity_id not in serials:
+                action["entity_id"] = by_name.get(object_id.replace("_", " ").casefold(), entity_id)
+
+    for scene in scenes:
+        apple_name = scene.get("name")
         if not apple_name or not scene.get("actions"):
             continue
         payload = {
@@ -150,7 +164,7 @@ def sync(scenes: list[dict[str, Any]], dry_run: bool = False) -> list[str]:
         if result.get("status") == "error":
             raise RuntimeError(f"{apple_name}: {result}")
         count = result.get("action_count", len(scene["actions"]))
-        label = apple_name if apple_name == scene.get("name") else f"{apple_name} (HA name {scene.get('name')})"
+        label = apple_name
         line = f"{label}: {'planned' if dry_run else 'synced'} ({count} HomeKit actions)"
         missing = [
             item.get("entity_id", "")
@@ -169,17 +183,20 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--force", action="store_true", help="sync even if scenes.yaml hash is unchanged")
     ap.add_argument("--dry-run", action="store_true", help="plan only; do not mutate Apple Home")
+    ap.add_argument("--only", action="append", help="sync only the scene with this name (repeatable)")
     args = ap.parse_args()
 
     scenes = load_ha_scenes()
-    assign_apple_names(scenes)
+    check_unique_names(scenes)
+    if args.only:
+        scenes = [s for s in scenes if s["name"] in args.only]
     digest = canonical_hash(scenes)
     old = STATE_FILE.read_text().strip() if STATE_FILE.exists() else ""
-    if not args.force and old == digest:
+    if not args.force and not args.only and old == digest:
         return 0  # silent no-op for cron
 
     messages = sync(scenes, dry_run=args.dry_run)
-    if not args.dry_run:
+    if not args.dry_run and not args.only:
         STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
         STATE_FILE.write_text(digest + "\n")
     print("HA → Apple Home scene sync complete:")
